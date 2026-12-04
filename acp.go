@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 // Resident `agy acp` mode: one long-lived agy process per account home serves requests
@@ -132,10 +133,12 @@ type acpClient struct {
 	models   acpModelSet
 
 	skipPermissions bool
-	dead            chan struct{}
-	deadOnce        sync.Once
-	deadErr         error
-	stderr          *tailBuffer
+	// systemPromptAppend: agy accepts _meta.antigravity.systemPrompt.append, which is not cut like inline prompts.
+	systemPromptAppend bool
+	dead               chan struct{}
+	deadOnce           sync.Once
+	deadErr            error
+	stderr             *tailBuffer
 }
 
 type tailBuffer struct {
@@ -443,7 +446,7 @@ func startACP(cfg pluginConfig, key string, temporary bool) (*acpClient, error) 
 
 	ctx, cancel := context.WithTimeout(context.Background(), acpInitTimeout)
 	defer cancel()
-	_, err = c.call(ctx, "initialize", map[string]any{
+	raw, err := c.call(ctx, "initialize", map[string]any{
 		"protocolVersion":    1,
 		"clientCapabilities": map[string]any{},
 		"clientInfo":         map[string]any{"name": pluginID, "version": pluginVersion},
@@ -453,6 +456,18 @@ func startACP(cfg pluginConfig, key string, temporary bool) (*acpClient, error) 
 		c.shutdown(err)
 		return nil, c.wrapErr(err)
 	}
+	var init struct {
+		AgentCapabilities struct {
+			Meta struct {
+				Antigravity struct {
+					SystemPrompt struct {
+						Append bool `json:"append"`
+					} `json:"systemPrompt"`
+				} `json:"antigravity"`
+			} `json:"_meta"`
+		} `json:"agentCapabilities"`
+	}
+	c.systemPromptAppend = json.Unmarshal(raw, &init) == nil && init.AgentCapabilities.Meta.Antigravity.SystemPrompt.Append
 	_ = temporary
 	return c, nil
 }
@@ -794,11 +809,20 @@ func (s acpSessionInfo) modelSet() acpModelSet {
 	return set
 }
 
-func (c *acpClient) newSession(ctx context.Context, cwd string) (acpSessionInfo, error) {
+// systemPromptMeta is agy's _meta extension that appends text to a session's system prompt.
+func systemPromptMeta(text string) map[string]any {
+	return map[string]any{"antigravity": map[string]any{"systemPrompt": map[string]any{"append": text}}}
+}
+
+func (c *acpClient) newSession(ctx context.Context, cwd, system string) (acpSessionInfo, error) {
 	var info acpSessionInfo
 	sctx, cancel := context.WithTimeout(ctx, acpSessionTimeout)
 	defer cancel()
-	raw, err := c.call(sctx, "session/new", map[string]any{"cwd": cwd, "mcpServers": []any{}})
+	params := map[string]any{"cwd": cwd, "mcpServers": []any{}}
+	if system != "" {
+		params["_meta"] = systemPromptMeta(system)
+	}
+	raw, err := c.call(sctx, "session/new", params)
 	if err != nil {
 		return info, err
 	}
@@ -811,6 +835,19 @@ func (c *acpClient) newSession(ctx context.Context, cwd string) (acpSessionInfo,
 		c.mu.Unlock()
 	}
 	return info, nil
+}
+
+// setOverlay replaces the system-prompt text a session/resume appended earlier (an empty overlay
+// clears it); the session/new append and the conversation are kept.
+func (c *acpClient) setOverlay(ctx context.Context, sessionID, cwd, overlay string) error {
+	sctx, cancel := context.WithTimeout(ctx, acpSessionTimeout)
+	defer cancel()
+	params := map[string]any{"sessionId": sessionID, "cwd": cwd, "mcpServers": []any{}}
+	if overlay != "" {
+		params["_meta"] = systemPromptMeta(overlay)
+	}
+	_, err := c.call(sctx, "session/resume", params)
+	return err
 }
 
 func (c *acpClient) closeSession(sessionID string) {
@@ -831,7 +868,7 @@ func (c *acpClient) listModels(ctx context.Context, cwd string) (acpModelSet, er
 	if len(cached.Bases)+len(cached.Variants) > 0 && time.Since(cached.Fetched) < acpModelCacheTTL {
 		return cached, nil
 	}
-	info, err := c.newSession(ctx, cwd)
+	info, err := c.newSession(ctx, cwd, "")
 	if err != nil {
 		return acpModelSet{}, err
 	}
@@ -865,6 +902,27 @@ func acpModelChoice(opts agyOptions, models acpModelSet) string {
 }
 
 type acpPromptBlock = map[string]any
+
+// acpPrompt is one turn's input. agy cuts inline prompts at about 192 KB but keeps its system
+// prompt whole, so an oversized request travels in system and the blocks only point at it.
+type acpPrompt struct {
+	blocks []acpPromptBlock
+	system string // session/new append for a new session, session/resume overlay for a reused one
+	parts  int    // forwarded follow-ups in a reused session's overlay
+}
+
+// errACPSystemPrompt means agy cannot carry the request in its system prompt (no support, or the
+// request exceeds the model's context budget); runACP then stages the request to a file.
+var errACPSystemPrompt = errors.New("agy acp cannot carry the request in its system prompt")
+
+// isContextBudgetError matches the reply agy sends instead of an RPC error when the system prompt
+// leaves no room in the model's context, e.g. "⚠ agent executor error: generating and executing:
+// serializing trajectory: maxMessageTokens must be positive, got 0".
+func isContextBudgetError(text string) bool {
+	text = strings.TrimSpace(text)
+	return strings.Contains(text, "agent executor error") && strings.Contains(text, "serializing trajectory:") &&
+		(strings.Contains(text, "maxMessageTokens") || strings.Contains(text, "context token budget"))
+}
 
 func acpUsageToAgy(raw json.RawMessage) agyUsage {
 	var u struct {
@@ -927,17 +985,44 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 		emitted = true
 		return onUpdate(u)
 	}
-	var blocks []acpPromptBlock
+	// run falls back to a staged file when agy cannot take the request through its system prompt.
+	run := func(prompt acpPrompt, reuse *acpConv) (agyResult, *acpConv, error, bool) {
+		result, conv, err, retryable := runACPOnce(ctx, cfg, opts, prompt, wrapped, onPromptStart, reuse)
+		if !errors.Is(err, errACPSystemPrompt) {
+			return result, conv, err, retryable
+		}
+		// runACPOnce keeps a reused session open for the staged retry; close it if that retry never runs.
+		abandon := func() {
+			if reuse != nil {
+				safeGo("closeConv", func() { reuse.client.closeSession(reuse.sessionID) })
+			}
+		}
+		if ctx.Err() != nil {
+			abandon()
+			return result, nil, err, false
+		}
+		stage := plan.stageFull
+		if reuse != nil {
+			stage = plan.stageFollow
+		}
+		staged, stageErr := stage()
+		if stageErr != nil {
+			abandon()
+			return agyResult{}, nil, stageErr, false
+		}
+		return runACPOnce(ctx, cfg, opts, staged, wrapped, onPromptStart, reuse)
+	}
+	var prompt acpPrompt
 	var reuse *acpConv
 	if plan.reuse != nil {
-		blocks, reuse = plan.follow, plan.reuse
+		prompt, reuse = plan.follow, plan.reuse
 	} else {
 		var err error
-		if blocks, err = plan.ensureFull(); err != nil {
+		if prompt, err = plan.ensureFull(); err != nil {
 			return agyResult{}, nil, err
 		}
 	}
-	result, conv, err, retryable := runACPOnce(ctx, cfg, opts, blocks, wrapped, onPromptStart, reuse)
+	result, conv, err, retryable := run(prompt, reuse)
 	// A reused session that is gone (agy restarted, session evicted) is replayed in full, as is a
 	// fresh session whose resident died; both only before any chunk reached the client.
 	if err != nil && !emitted && (canRetry == nil || canRetry()) && ctx.Err() == nil && (retryable || (reuse != nil && sessionGone(err))) {
@@ -945,7 +1030,7 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 		if fullErr != nil {
 			return agyResult{}, nil, fullErr
 		}
-		result, conv, err, _ = runACPOnce(ctx, cfg, opts, full, wrapped, onPromptStart, nil)
+		result, conv, err, _ = run(full, nil)
 	}
 	return result, conv, err
 }
@@ -957,15 +1042,22 @@ func sessionGone(err error) bool {
 
 // runACPOnce runs one turn on reuse's session, or a fresh one. A successful turn leaves the session
 // open for the caller to retain; retryable=true only when the resident died under the request.
-func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks []acpPromptBlock, onUpdate func(acpUpdate) error, onPromptStart func(), reuse *acpConv) (agyResult, *acpConv, error, bool) {
+func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, prompt acpPrompt, onUpdate func(acpUpdate) error, onPromptStart func(), reuse *acpConv) (agyResult, *acpConv, error, bool) {
 	var c *acpClient
 	var sessionID string
+	cwd := resolveSessionWorkdir(cfg.Workdir)
 	if reuse != nil {
 		c, sessionID = reuse.client, reuse.sessionID
 		c.busy.Add(1)
 		defer c.busy.Add(-1)
 		if !c.alive() {
 			return agyResult{}, nil, errors.New("resident agy of the reused session exited"), true
+		}
+		if prompt.system != reuse.overlay {
+			if err := c.setOverlay(ctx, sessionID, cwd, prompt.system); err != nil {
+				c.closeSession(sessionID)
+				return agyResult{}, nil, c.wrapErr(err), !c.alive()
+			}
 		}
 	} else {
 		var err error
@@ -974,7 +1066,10 @@ func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks [
 		}
 		c.busy.Add(1)
 		defer c.busy.Add(-1)
-		info, err := c.newSession(ctx, resolveSessionWorkdir(cfg.Workdir))
+		if prompt.system != "" && !c.systemPromptAppend {
+			return agyResult{}, nil, errACPSystemPrompt, false
+		}
+		info, err := c.newSession(ctx, cwd, prompt.system)
 		if err != nil {
 			return agyResult{}, nil, c.wrapErr(err), !c.alive()
 		}
@@ -995,17 +1090,36 @@ func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks [
 	if onPromptStart != nil {
 		onPromptStart()
 	}
-	result, err, retryable := runACPTurn(ctx, c, sessionID, sink, blocks, onUpdate)
+	// A system prompt that changed this turn may not fit the model's context, which agy reports as reply text.
+	guard := prompt.system != "" && (reuse == nil || prompt.system != reuse.overlay)
+	result, err, retryable := runACPTurn(ctx, c, sessionID, sink, prompt.blocks, onUpdate, guard)
+	if errors.Is(err, errACPSystemPrompt) && reuse != nil {
+		// The session itself is intact: drop the overlay that did not fit and keep it for the staged retry.
+		c.unregister(sessionID)
+		if rErr := c.setOverlay(ctx, sessionID, cwd, reuse.overlay); rErr != nil {
+			c.closeSession(sessionID)
+			return result, nil, c.wrapErr(rErr), !c.alive()
+		}
+		return result, nil, err, false
+	}
 	if err != nil {
 		c.closeSession(sessionID)
 		return result, nil, err, retryable
 	}
 	c.unregister(sessionID)
-	return result, &acpConv{client: c, sessionID: sessionID}, nil, false
+	conv := &acpConv{client: c, sessionID: sessionID}
+	if reuse != nil {
+		conv.overlay, conv.overlayParts = prompt.system, prompt.parts
+	}
+	return result, conv, nil, false
 }
 
+// agyExecutorError starts the reply agy sends instead of an RPC error when a turn cannot run.
+const agyExecutorError = "⚠ agent executor error"
+
 // runACPTurn sends one prompt on an open session and streams its reply and thoughts through onUpdate.
-func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []acpPromptBlock, onUpdate func(acpUpdate) error) (agyResult, error, bool) {
+// With guard set, reply text that may be agy's context-budget error is held back until it is ruled out.
+func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []acpPromptBlock, onUpdate func(acpUpdate) error, guard bool) (agyResult, error, bool) {
 	done := make(chan acpPromptOutcome, 1)
 	go func() {
 		defer func() {
@@ -1018,8 +1132,19 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 	}()
 
 	var text strings.Builder
+	var held []acpUpdate
 	cancelTurn := func() {
 		c.notify("session/cancel", map[string]any{"sessionId": sessionID})
+	}
+	release := func() error {
+		guard = false
+		for _, u := range held {
+			if err := onUpdate(u); err != nil {
+				return err
+			}
+		}
+		held = nil
+		return nil
 	}
 	handle := func(items []acpUpdate) error {
 		for _, u := range items {
@@ -1028,6 +1153,17 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 			}
 			if u.Kind == "agent_message_chunk" {
 				text.WriteString(u.Text)
+				if guard {
+					held = append(held, u)
+					sofar := strings.TrimLeftFunc(text.String(), unicode.IsSpace)
+					if strings.HasPrefix(sofar, agyExecutorError) || strings.HasPrefix(agyExecutorError, sofar) {
+						continue
+					}
+					if err := release(); err != nil {
+						return err
+					}
+					continue
+				}
 			}
 			if err := onUpdate(u); err != nil {
 				return err
@@ -1065,6 +1201,13 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 			}
 			if res.StopReason == "refusal" {
 				return agyResult{}, pError("agy_refusal", "Antigravity refused the request", http.StatusBadRequest), false
+			}
+			if guard && isContextBudgetError(text.String()) {
+				log.Printf("cliproxy-antigravity: agy acp could not fit the system prompt into the model context: %s", strings.TrimSpace(text.String()))
+				return agyResult{}, errACPSystemPrompt, false
+			}
+			if err := release(); err != nil {
+				return agyResult{}, errACPClientGone, false
 			}
 			return agyResult{
 				ConversationID: sessionID,

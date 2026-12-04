@@ -37,9 +37,19 @@ while IFS= read -r line; do
   method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
   case "$method" in
     initialize)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      if [ -n "$ACP_SYSTEM_APPEND" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}}}\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      fi
+      ;;
+    session/resume)
+      printf '%s\n' "$line" >> "$ACP_SESSION_LOG"
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$sid"
       ;;
     session/new)
+      printf '%s\n' "$line" >> "$ACP_SESSION_LOG"
       session_n=$((session_n + 1))
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-%s","configOptions":[{"id":"model","category":"model","options":[{"value":"gemini-4-hydrogen","name":"Gemini 4 Hydrogen"}]}],"models":{"availableModels":[{"modelId":"gemini-4-hydrogen-xhigh","name":"Gemini 4 Hydrogen (XHigh)"},{"modelId":"gemini-4-hydrogen-max","name":"Gemini 4 Hydrogen (Max)"}]}}}\n' "$id" "$session_n"
       ;;
@@ -51,6 +61,11 @@ while IFS= read -r line; do
     session/prompt)
       printf '%s\n' "$line" >> "$ACP_PROMPT_LOG"
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      if [ -n "$ACP_BUDGET_ERROR" ] && tail -n 1 "$ACP_SESSION_LOG" | grep -q 'FORWARDED'; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\\n⚠ agent executor error: generating and executing: serializing trajectory: maxMessageTokens must be positive, got 0\\n"}}}}\n' "$sid"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+        continue
+      fi
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"**Thinking** it over"}}}}\n' "$sid"
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"acp ok (%s)"}}}}\n' "$sid" "$sid"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":4,"cachedReadTokens":5,"thoughtTokens":1}}}\n' "$id"
@@ -78,6 +93,7 @@ func setupFakeACP(t *testing.T) (pluginConfig, string, string, string) {
 	t.Setenv("ACP_PID_LOG", pidLog)
 	t.Setenv("ACP_MODEL_LOG", modelLog)
 	t.Setenv("ACP_PROMPT_LOG", promptLog)
+	t.Setenv("ACP_SESSION_LOG", filepath.Join(dir, "sessions.log"))
 
 	cfg := defaultConfig()
 	cfg.BinaryPath = bin
@@ -785,7 +801,7 @@ func TestACPProtectedMediaCountLimitAndWriteCancellationAndTempShutdown(t *testi
 	}
 }
 
-func TestACPStagesOversizedPromptAndRemovesItOnRelease(t *testing.T) {
+func TestACPSendsOversizedPromptThroughSystemPromptOrStagesIt(t *testing.T) {
 	useTempStagingDir(t)
 	cfg := pluginConfig{BinaryPath: "agy", Mode: modeACP, MaxPromptBytes: 20000, MaxPromptAction: promptActionStage}
 	blob := strings.Repeat("x", 30000)
@@ -793,9 +809,22 @@ func TestACPStagesOversizedPromptAndRemovesItOnRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	inline, _ := plan.full[0]["text"].(string)
-	if len(plan.full) != 1 || len(inline) >= cfg.MaxPromptBytes || strings.Contains(inline, blob) {
-		t.Fatalf("expected a short handoff prompt, got %d blocks / %d bytes", len(plan.full), len(inline))
+	inline, _ := plan.full.blocks[0]["text"].(string)
+	if len(plan.full.blocks) != 1 || len(inline) >= cfg.MaxPromptBytes || strings.Contains(inline, blob) || !strings.Contains(inline, "[FORWARDED CLIENT REQUEST]") {
+		t.Fatalf("expected a short pointer to the system prompt, got %d blocks: %.300s", len(plan.full.blocks), inline)
+	}
+	if !strings.Contains(plan.full.system, blob) || plan.stagedPath != "" {
+		t.Fatalf("expected the request in the system prompt and nothing staged, got %d bytes / staged %q", len(plan.full.system), plan.stagedPath)
+	}
+
+	// Without system-prompt support the request is staged instead.
+	staged, err := plan.stageFull()
+	if err != nil {
+		t.Fatal(err)
+	}
+	inline, _ = staged.blocks[0]["text"].(string)
+	if staged.system != "" || len(inline) >= cfg.MaxPromptBytes || strings.Contains(inline, blob) {
+		t.Fatalf("expected a short staged handoff, got system=%d bytes, inline=%d bytes", len(staged.system), len(inline))
 	}
 	path := stagedPathFromHandoff(t, inline)
 	if staged, err := os.ReadFile(path); err != nil || !strings.Contains(string(staged), blob) {
@@ -830,7 +859,7 @@ func TestACPOversizedFollowUpStagesNewMessagesOnReusedSession(t *testing.T) {
 	if plan.reuse == nil || plan.reuse.sessionID != "sess-1" || plan.hasFull {
 		t.Fatalf("an oversized follow-up should stay on the reused session, got reuse=%+v full=%v", plan.reuse, plan.hasFull)
 	}
-	inline, _ := plan.follow[0]["text"].(string)
+	inline, _ := plan.follow.blocks[0]["text"].(string)
 	if len(inline) >= cfg.MaxPromptBytes || strings.Contains(inline, blob) {
 		t.Fatalf("expected a short handoff prompt, got %d bytes", len(inline))
 	}
@@ -840,19 +869,134 @@ func TestACPOversizedFollowUpStagesNewMessagesOnReusedSession(t *testing.T) {
 		t.Fatalf("staged file should hold only the new message: %v", err)
 	}
 
-	// The reused session died, so runACP replays the full prompt, which stages it again.
-	full, err := plan.ensureFull()
+	// The reused session died, so runACP replays the full prompt; without system-prompt support it is staged again.
+	if _, err := plan.ensureFull(); err != nil {
+		t.Fatal(err)
+	}
+	full, err := plan.stageFull()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("staged follow-up %s should be removed when the full replay restages, stat err=%v", path, err)
 	}
-	fullText, _ := full[0]["text"].(string)
+	fullText, _ := full.blocks[0]["text"].(string)
 	fullPath := stagedPathFromHandoff(t, fullText)
 	plan.releaseMedia()
 	if _, err := os.Stat(fullPath); !os.IsNotExist(err) {
 		t.Fatalf("staged replay %s should be removed after the turn, stat err=%v", fullPath, err)
+	}
+}
+
+// oversizedACPRun runs one streamed request through the fake agy and returns the client stream and the
+// session/new + session/resume and session/prompt lines agy received.
+func oversizedACPRun(t *testing.T, cfg pluginConfig, payload string) (string, []string, []string) {
+	t.Helper()
+	prevEmit, prevClose := chatStreamEmitChunk, chatStreamClose
+	t.Cleanup(func() { chatStreamEmitChunk, chatStreamClose = prevEmit, prevClose })
+	var stream strings.Builder
+	chatStreamEmitChunk = func(_ string, chunk []byte) error {
+		stream.Write(chunk)
+		return nil
+	}
+	var closeErr error
+	chatStreamClose = func(_ string, err error) { closeErr = err }
+	executeStreamACP(rpcExecutorRequest{StreamID: "s-big", Model: "agy/gemini-4-hydrogen", Payload: []byte(payload)}, cfg, agyOptions{NativeModel: "gemini-4-hydrogen"})
+	if closeErr != nil {
+		t.Fatalf("stream closed with error: %v", closeErr)
+	}
+	read := func(path string) []string {
+		raw, _ := os.ReadFile(path)
+		return strings.Split(strings.TrimSpace(string(raw)), "\n")
+	}
+	return stream.String(), read(os.Getenv("ACP_SESSION_LOG")), read(os.Getenv("ACP_PROMPT_LOG"))
+}
+
+func TestACPOversizedPromptTravelsInSystemPromptAndFollowUpsInOverlay(t *testing.T) {
+	useTempModelCache(t)
+	useTempStagingDir(t)
+	t.Setenv("ACP_SYSTEM_APPEND", "1")
+	cfg, _, _, _ := setupFakeACP(t)
+	cfg.MaxPromptBytes, cfg.MaxPromptAction = 20000, promptActionStage
+	t.Cleanup(dropAllConvs)
+
+	blob := strings.Repeat("x", 30000)
+	stream, sessions, prompts := oversizedACPRun(t, cfg, `{"model":"agy/gemini-4-hydrogen","stream":true,"messages":[{"role":"user","content":"`+blob+`"}]}`)
+	if !strings.Contains(stream, `"content":"acp ok (sess-1)"`) {
+		t.Fatalf("unexpected stream: %s", stream)
+	}
+	if len(sessions) != 1 || !strings.Contains(sessions[0], `"append":"[FORWARDED CLIENT REQUEST]`) || !strings.Contains(sessions[0], blob) {
+		t.Fatalf("session/new should carry the whole request in the system prompt, got %.300s", sessions)
+	}
+	if strings.Contains(prompts[0], blob) || strings.Contains(prompts[0], promptStagingDir()) {
+		t.Fatalf("the inline prompt should only point at the system prompt, got %.300s", prompts[0])
+	}
+
+	// An oversized follow-up goes into the reused session's overlay through session/resume.
+	blob2 := strings.Repeat("y", 30000)
+	_, sessions, prompts = oversizedACPRun(t, cfg, `{"model":"agy/gemini-4-hydrogen","stream":true,"messages":[{"role":"user","content":"`+blob+`"},{"role":"assistant","content":"acp ok (sess-1)"},{"role":"user","content":"`+blob2+`"}]}`)
+	if len(sessions) != 2 || !strings.Contains(sessions[1], `"method":"session/resume"`) || !strings.Contains(sessions[1], "[FORWARDED FOLLOW-UP 1]") || !strings.Contains(sessions[1], blob2) {
+		t.Fatalf("expected a session/resume overlay with the follow-up, got %.300s", sessions[len(sessions)-1])
+	}
+	if !strings.Contains(prompts[1], `"sessionId":"sess-1"`) || strings.Contains(prompts[1], blob2) {
+		t.Fatalf("the follow-up should stay on sess-1 and only point at the overlay, got %.300s", prompts[1])
+	}
+
+	// A small follow-up keeps the overlay without another resume; the next oversized one resends part 1.
+	_, sessions, _ = oversizedACPRun(t, cfg, `{"model":"agy/gemini-4-hydrogen","stream":true,"messages":[{"role":"user","content":"`+blob+`"},{"role":"assistant","content":"acp ok (sess-1)"},{"role":"user","content":"`+blob2+`"},{"role":"assistant","content":"acp ok (sess-1)"},{"role":"user","content":"small"}]}`)
+	if len(sessions) != 2 {
+		t.Fatalf("a small follow-up should not touch the overlay, got %d session calls", len(sessions))
+	}
+	blob3 := strings.Repeat("z", 30000)
+	_, sessions, _ = oversizedACPRun(t, cfg, `{"model":"agy/gemini-4-hydrogen","stream":true,"messages":[{"role":"user","content":"`+blob+`"},{"role":"assistant","content":"acp ok (sess-1)"},{"role":"user","content":"`+blob2+`"},{"role":"assistant","content":"acp ok (sess-1)"},{"role":"user","content":"small"},{"role":"assistant","content":"acp ok (sess-1)"},{"role":"user","content":"`+blob3+`"}]}`)
+	last := sessions[len(sessions)-1]
+	if len(sessions) != 3 || !strings.Contains(last, blob2) || !strings.Contains(last, "[FORWARDED FOLLOW-UP 2]") || !strings.Contains(last, blob3) {
+		t.Fatalf("the second oversized follow-up should resend part 1 with part 2, got %d calls, last %.200s", len(sessions), last)
+	}
+}
+
+func TestACPContextBudgetErrorFallsBackToStagingWithoutLeakingIt(t *testing.T) {
+	useTempModelCache(t)
+	useTempStagingDir(t)
+	t.Setenv("ACP_SYSTEM_APPEND", "1")
+	t.Setenv("ACP_BUDGET_ERROR", "1")
+	cfg, _, _, _ := setupFakeACP(t)
+	cfg.MaxPromptBytes, cfg.MaxPromptAction = 20000, promptActionStage
+	t.Cleanup(dropAllConvs)
+
+	blob := strings.Repeat("x", 30000)
+	stream, sessions, prompts := oversizedACPRun(t, cfg, `{"model":"agy/gemini-4-hydrogen","stream":true,"messages":[{"role":"user","content":"`+blob+`"}]}`)
+	if strings.Contains(stream, "executor error") || !strings.Contains(stream, `"content":"acp ok (sess-2)"`) {
+		t.Fatalf("the budget error must not reach the client and the staged retry should answer, got %s", stream)
+	}
+	if len(sessions) != 2 || strings.Contains(sessions[1], "FORWARDED") || len(prompts) != 2 || !strings.Contains(prompts[1], promptStagingDir()) {
+		t.Fatalf("expected a fresh session with a staged handoff after the budget error, got sessions=%d prompts=%.300s", len(sessions), prompts)
+	}
+
+	// On a reused session the overlay that did not fit is cleared again and the follow-up is staged on the same session.
+	blob2 := strings.Repeat("y", 30000)
+	stream, sessions, prompts = oversizedACPRun(t, cfg, `{"model":"agy/gemini-4-hydrogen","stream":true,"messages":[{"role":"user","content":"`+blob+`"},{"role":"assistant","content":"acp ok (sess-2)"},{"role":"user","content":"`+blob2+`"}]}`)
+	if strings.Contains(stream, "executor error") || !strings.Contains(stream, `"content":"acp ok (sess-2)"`) {
+		t.Fatalf("expected the staged follow-up to answer on sess-2, got %s", stream)
+	}
+	if n := len(sessions); n != 4 || !strings.Contains(sessions[2], "[FORWARDED FOLLOW-UP 1]") || strings.Contains(sessions[3], "_meta") {
+		t.Fatalf("expected an overlay resume and then a clearing resume, got %d calls: %.300s", n, sessions[2:])
+	}
+	if last := prompts[len(prompts)-1]; !strings.Contains(last, `"sessionId":"sess-2"`) || !strings.Contains(last, promptStagingDir()) {
+		t.Fatalf("expected a staged handoff on sess-2, got %.300s", last)
+	}
+}
+
+func TestIsContextBudgetError(t *testing.T) {
+	for text, want := range map[string]bool{
+		"\n⚠ agent executor error: generating and executing: serializing trajectory: maxMessageTokens must be positive, got 0\n":    true,
+		"⚠ agent executor error: generating and executing: serializing trajectory: no messages fit within the context token budget": true,
+		"⚠ agent executor error: generating and executing: rate limited":                                                            false,
+		"The maxMessageTokens setting must be positive.":                                                                            false,
+	} {
+		if got := isContextBudgetError(text); got != want {
+			t.Errorf("isContextBudgetError(%q) = %v, want %v", text, got, want)
+		}
 	}
 }
 

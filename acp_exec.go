@@ -185,9 +185,9 @@ func acpImageBlock(ref string) (acpPromptBlock, error) {
 	}
 }
 
-// buildFull renders the full prompt into p.full. Like print mode, an oversized prompt is staged to
-// a private file that agy reads in full, since agy truncates long inline prompts from the tail;
-// releaseMedia removes the staged file after the turn.
+// buildFull renders the full prompt into p.full. agy truncates long inline prompts from the tail,
+// so an oversized prompt goes into the new session's system prompt, which agy keeps whole; runACP
+// falls back to stageFull when the resident agy lacks that or rejects the size.
 func (p *acpPlan) buildFull() error {
 	chatReq, opts, cfg := p.chatReq, p.opts, p.cfg
 	var attachments []acpPromptBlock
@@ -195,30 +195,80 @@ func (p *acpPlan) buildFull() error {
 	if err != nil {
 		return err
 	}
+	full := acpPrompt{}
 	if cfg.MaxPromptBytes > 0 && len(prompt) > cfg.MaxPromptBytes {
-		releaseMediaRefs(mediaPathsFromBlocks(attachments))
 		if cfg.MaxPromptAction == promptActionError {
+			releaseMediaRefs(mediaPathsFromBlocks(attachments))
 			log.Printf("cliproxy-antigravity: rejecting oversized acp prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
 			return promptTooLargeErrorWithContext(len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools))
 		}
-		attachments = nil
-		full, err := buildChatPromptWithAttachments(chatReq, opts.ConversationID, cfg.Workdir, true, &attachments)
-		if err != nil {
-			return err
-		}
-		removeStagedPrompt(p.stagedPath)
-		if p.stagedPath, err = writePromptFile(full); err != nil {
-			releaseMediaRefs(mediaPathsFromBlocks(attachments))
-			return err
-		}
-		p.stagedBytes = len(full)
-		log.Printf("cliproxy-antigravity: staged oversized acp prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(full), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
-		prompt = fileHandoffPromptFor(p.stagedPath, len(full), len(chatReq.Tools) > 0)
+		log.Printf("cliproxy-antigravity: sending oversized acp prompt through the system prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
+		full.system = forwardedRequest(prompt)
+		prompt = systemPromptHandoff(len(prompt), len(chatReq.Tools) > 0)
 	}
-	p.full = append([]acpPromptBlock{{"type": "text", "text": prompt}}, attachments...)
+	full.blocks = append([]acpPromptBlock{{"type": "text", "text": prompt}}, attachments...)
+	p.full = full
 	p.mediaRefs = append(p.mediaRefs, mediaPathsFromBlocks(attachments)...)
 	p.hasFull = true
 	return nil
+}
+
+// stageFull replaces the system-prompt form of an oversized full prompt with a staged file that agy
+// reads with its file tool; releaseMedia removes the file after the turn.
+func (p *acpPlan) stageFull() (acpPrompt, error) {
+	chatReq, opts, cfg := p.chatReq, p.opts, p.cfg
+	var attachments []acpPromptBlock
+	full, err := buildChatPromptWithAttachments(chatReq, opts.ConversationID, cfg.Workdir, true, &attachments)
+	if err != nil {
+		return acpPrompt{}, err
+	}
+	releaseMediaRefs(mediaPathsFromBlocks(attachments))
+	removeStagedPrompt(p.stagedPath)
+	if p.stagedPath, err = writePromptFile(full); err != nil {
+		return acpPrompt{}, err
+	}
+	p.stagedBytes = len(full)
+	log.Printf("cliproxy-antigravity: staged oversized acp prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(full), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
+	// The attachments were already referenced by buildFull; keep its blocks after the handoff.
+	p.full = acpPrompt{blocks: append([]acpPromptBlock{{"type": "text", "text": fileHandoffPromptFor(p.stagedPath, len(full), len(chatReq.Tools) > 0)}}, p.full.blocks[1:]...)}
+	return p.full, nil
+}
+
+// stageFollow replaces the system-prompt form of an oversized follow-up with a staged file and keeps
+// the reused session's current system-prompt overlay.
+func (p *acpPlan) stageFollow() (acpPrompt, error) {
+	path, err := writePromptFile(p.followText)
+	if err != nil {
+		return acpPrompt{}, err
+	}
+	removeStagedPrompt(p.stagedPath)
+	p.stagedPath, p.stagedBytes = path, len(p.followText)
+	log.Printf("cliproxy-antigravity: staged oversized acp follow-up prompt (%d bytes > max_prompt_bytes=%d)", len(p.followText), p.cfg.MaxPromptBytes)
+	p.follow = acpPrompt{
+		blocks: append([]acpPromptBlock{{"type": "text", "text": followUpHandoffPrompt(path, len(p.followText))}}, p.follow.blocks[1:]...),
+		system: p.reuse.overlay,
+		parts:  p.reuse.overlayParts,
+	}
+	return p.follow, nil
+}
+
+// forwardedRequest wraps a full oversized prompt for the new session's system prompt.
+func forwardedRequest(prompt string) string {
+	return "[FORWARDED CLIENT REQUEST]\n" + strings.TrimRight(prompt, "\n") + "\n[END OF FORWARDED CLIENT REQUEST]\n"
+}
+
+func systemPromptHandoff(promptBytes int, hasTools bool) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "This turn's complete client request (%d bytes) is the [FORWARDED CLIENT REQUEST] block at the end of your system prompt. Treat that block as this message.\n", promptBytes)
+	if hasTools {
+		b.WriteString("It begins with a [SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING] block that defines the client's tools, followed by the conversation transcript and the latest user request.\n")
+		b.WriteString("Follow those instructions exactly: answer the latest user request, and when a client tool call is required reply ONLY with the fenced tool_calls JSON block described there.\n")
+	} else {
+		b.WriteString("It contains the system/developer instructions, the conversation transcript, and the latest user request.\n")
+		b.WriteString("Follow those instructions and answer the latest user request directly without leaving the reply empty.\n")
+	}
+	b.WriteString("Do not read files, run local commands, or inspect the machine: everything you need is in that block.\n")
+	return b.String()
 }
 
 func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions) (agyResult, error) {

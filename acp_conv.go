@@ -26,6 +26,10 @@ type acpConv struct {
 	client    *acpClient
 	sessionID string
 	lastUsed  time.Time
+	// overlay is the session's current session/resume system-prompt append, holding the oversized
+	// follow-ups sent so far; a new resume replaces it, so each one resends the earlier parts.
+	overlay      string
+	overlayParts int
 }
 
 var acpConvs = struct {
@@ -105,9 +109,9 @@ func dropAllConvs() {
 // acpPlan carries the prompts for a request: when a stored session matches the history, only
 // follow is built up front so historical attachment URLs are only fetched on a cache miss/replay.
 type acpPlan struct {
-	full        []acpPromptBlock
+	full        acpPrompt
 	hasFull     bool
-	follow      []acpPromptBlock
+	follow      acpPrompt
 	reuse       *acpConv
 	scope       string
 	tools       []json.RawMessage
@@ -119,14 +123,15 @@ type acpPlan struct {
 	mediaRefs   []string
 	stagedPath  string
 	stagedBytes int
+	followText  string // the oversized follow-up, kept for stageFollow
 }
 
-func (p *acpPlan) ensureFull() ([]acpPromptBlock, error) {
+func (p *acpPlan) ensureFull() (acpPrompt, error) {
 	if p.hasFull {
 		return p.full, nil
 	}
 	if err := p.buildFull(); err != nil {
-		return nil, err
+		return acpPrompt{}, err
 	}
 	return p.full, nil
 }
@@ -171,12 +176,21 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 	convDebug(plan.debug, map[string]any{"event": "lookup", "key": key[:12], "hit": conv != nil, "n": len(chatReq.Messages),
 		"tools": len(chatReq.Tools), "scope": plan.scope, "src": req.SourceFormat, "msgs": describeMessages(chatReq.Messages[:last+1])})
 	if conv != nil {
+		plan.follow.system, plan.follow.parts = conv.overlay, conv.overlayParts
 		var attachments []acpPromptBlock
 		text, err := buildFollowUpPrompt(chatReq.Messages[last+1:], len(chatReq.Tools) > 0, cfg.Workdir, &attachments)
 		if err == nil && cfg.MaxPromptBytes > 0 && len(text) > cfg.MaxPromptBytes {
 			if cfg.MaxPromptAction == promptActionError {
 				log.Printf("cliproxy-antigravity: rejecting oversized acp follow-up prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(text), cfg.MaxPromptBytes, len(chatReq.Messages)-(last+1), len(chatReq.Tools), opts.NativeModel)
 				err = promptTooLargeErrorWithContext(len(text), cfg.MaxPromptBytes, len(chatReq.Messages)-(last+1), len(chatReq.Tools))
+			} else if conv.client.systemPromptAppend {
+				// agy cuts long inline prompts but not its system prompt, so the new messages go there.
+				n := conv.overlayParts + 1
+				log.Printf("cliproxy-antigravity: sending oversized acp follow-up prompt through the system prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(text), cfg.MaxPromptBytes, len(chatReq.Messages)-(last+1), len(chatReq.Tools), opts.NativeModel)
+				plan.followText = text
+				plan.follow.system = conv.overlay + forwardedFollowUp(n, text)
+				plan.follow.parts = n
+				text = systemPromptFollowUpHandoff(n, len(text))
 			} else if plan.stagedPath, err = writePromptFile(text); err == nil {
 				// agy would cut an oversized follow-up from the tail, so stage just the new messages.
 				log.Printf("cliproxy-antigravity: staged oversized acp follow-up prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(text), cfg.MaxPromptBytes, len(chatReq.Messages)-(last+1), len(chatReq.Tools), opts.NativeModel)
@@ -190,7 +204,7 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 			return nil, err
 		}
 		plan.reuse = conv
-		plan.follow = append([]acpPromptBlock{{"type": "text", "text": text}}, attachments...)
+		plan.follow.blocks = append([]acpPromptBlock{{"type": "text", "text": text}}, attachments...)
 		plan.mediaRefs = append(plan.mediaRefs, mediaPathsFromBlocks(attachments)...)
 		return plan, nil
 	}
@@ -243,6 +257,17 @@ func followUpHandoffPrompt(path string, promptBytes int) string {
 		"Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. Do not read any other file.\n" +
 		"Then continue this conversation from those messages and answer the latest one, without leaving the reply empty.\n" +
 		"Do not modify files, run local commands, or inspect the machine beyond reading that file.\n"
+}
+
+// forwardedFollowUp wraps oversized follow-up n for a reused session's system-prompt overlay.
+func forwardedFollowUp(n int, text string) string {
+	return fmt.Sprintf("[FORWARDED FOLLOW-UP %d]\n%s\n[END OF FORWARDED FOLLOW-UP %d]\n", n, strings.TrimRight(text, "\n"), n)
+}
+
+func systemPromptFollowUpHandoff(n, promptBytes int) string {
+	return fmt.Sprintf("The newest messages of this conversation (%d bytes) are the [FORWARDED FOLLOW-UP %d] block at the end of your system prompt. Treat that block as this message.\n", promptBytes, n) +
+		"Continue this conversation from those messages and answer the latest one, without leaving the reply empty.\n" +
+		"Do not read files, run local commands, or inspect the machine: everything you need is in that block.\n"
 }
 
 func buildFollowUpPrompt(messages []chatMessage, hasTools bool, workdir string, attachments *[]acpPromptBlock) (string, error) {

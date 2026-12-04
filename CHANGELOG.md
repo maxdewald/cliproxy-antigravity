@@ -10,7 +10,7 @@ All notable changes to this project will be documented here.
 
 ### Fixed
 
-- `mode: acp` stages prompts over `max_prompt_bytes` like print mode instead of letting `agy` drop their tail; an oversized follow-up stages only its new messages and stays on the reused session.
+- `mode: acp` sends prompts over `max_prompt_bytes` through the session system prompt instead of letting `agy` drop their tail, so `agy` answers without reading a staged file first (about 4–12 s instead of 16–48 s); it stages the prompt only when `agy` lacks that extension or the model's context cannot hold it.
 
 ## [0.7.1] - 2026-11-26
 
