@@ -13,6 +13,8 @@ All notable changes to this project will be documented here.
 - Client tool calls whose arguments held a backslash, such as the regex `\s`, came back as plain text because the model had to hand-escape them as JSON. The model now writes calls in Anthropic's text format, `<function_calls>` holding `<invoke>`/`<parameter>` blocks with verbatim values, and the plugin builds the JSON from the tool schema.
 - `mode: acp` stages prompts over `max_prompt_bytes` like print mode instead of letting `agy` drop their tail; an oversized follow-up stages only its new messages and stays on the reused session.
 - The staged-prompt handoff lists every `read_file` range, so `agy` reads the file in one round of parallel calls instead of 2–3 (about half the read time).
+- Object and array tool parameters whose schema holds a string field, such as `ask_user.requestedSchema`, reached the client as JSON-encoded strings. The parser now reads only each parameter schema's top-level `type`, `enum`, `const`, `anyOf` and `oneOf`.
+- Each model lists the efforts `agy` offers as `<base>-<effort>` variants. Before, CLIProxyAPI filled in GPT's levels, so clients offered Max for every agy model.
 
 ### Removed
 
